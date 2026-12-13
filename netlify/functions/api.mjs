@@ -1,0 +1,13 @@
+const COOKIE='journal_author';
+const env = name => globalThis.Netlify?.env?.get(name) || process.env[name];
+function cookies(req){return Object.fromEntries((req.headers.get('cookie')||'').split(';').map(s=>s.trim().split('=')).filter(x=>x.length===2));}
+function cookie(value,age){return `${COOKIE}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${age}`;}
+function reply(data,status=200,headers={}){return Response.json(data,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});}
+async function call(req,body){const url=env('JOURNAL_APPS_SCRIPT_URL'),key=env('JOURNAL_PROXY_SECRET');if(!url||!key)throw Error('Missing Netlify API environment variables.');const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,proxySecret:key,token:cookies(req)[COOKIE]||''}),redirect:'follow',signal:AbortSignal.timeout(50000)});if(!res.ok)throw Error('Google Apps Script returned '+res.status);return await res.json();}
+export default async function handler(req){try{
+ const url=new URL(req.url);const origin=req.headers.get('origin');if(origin&&origin!==url.origin)return reply({ok:false,error:'Invalid origin.'},403);
+ if(req.method==='GET'&&url.searchParams.has('media')){const id=url.searchParams.get('media'),range=req.headers.get('range')||'bytes=0-',m=/^bytes=(\d+)-(\d*)$/.exec(range),suffix=/^bytes=-(\d+)$/.exec(range);if(!m&&!suffix)return new Response(null,{status:416});const a=await call(req,{action:'media',id,...(suffix?{suffix:Number(suffix[1])}:{start:Number(m[1]),...(m[2]?{end:Number(m[2])}:{})})});if(!a.ok)return reply(a,a.status||400);const d=a.data,complete=d.start===0&&d.end===d.size-1&&!req.headers.has('range');return new Response(Buffer.from(d.data,'base64'),{status:complete?200:206,headers:{'Content-Type':d.mime,'Content-Length':String(d.end-d.start+1),'Accept-Ranges':'bytes',...(complete?{}:{'Content-Range':`bytes ${d.start}-${d.end}/${d.size}`}), 'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});}
+ if(req.method!=='POST')return reply({ok:false,error:'Method not allowed.'},405);
+ if(!req.headers.get('content-type')?.startsWith('application/json'))return reply({ok:false,error:'JSON required.'},415);
+ const body=await req.json();if(body.action==='media')return reply({ok:false,error:'Use the media endpoint.'},400);const a=await call(req,body);if(!a.ok)return reply(a,a.status||400);if(body.action==='login')return reply({ok:true,data:{}},200,{'Set-Cookie':cookie(a.data.token,28800)});if(body.action==='logout')return reply(a,200,{'Set-Cookie':cookie('',0)});return reply(a);
+ }catch(e){return reply({ok:false,error:'API unavailable. Check Netlify and Apps Script configuration.'},502);}}
